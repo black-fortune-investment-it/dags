@@ -1,0 +1,18 @@
+from airflow.sdk import DAG, task
+from cash_alert.cash_alert_report import run_task
+import pendulum
+
+
+with DAG(
+    dag_id="cash_alert_dag",          # 这个 DAG 在 Airflow 里的唯一名字
+    start_date=pendulum.datetime(2026, 11, 1, tz="Asia/Dubai"),
+    schedule="0 9 * * *",            # 调度时间：每天 09:00（Cron 表达式）
+    catchup=False,                   # 不补跑历史日期
+) as dag:
+
+    @task
+    def execute_my_script(ds: str):
+        # ds 是 Airflow 自动传过来的日期，比如 "2026-11-24"
+        run_task(ds)
+
+    execute_my_script()
