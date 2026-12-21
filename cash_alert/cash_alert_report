@@ -1,0 +1,307 @@
+import os
+import yaml
+import smtplib
+import psycopg2
+from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+
+# ============================= 1. 配置加载 ==============================
+def load_configs(
+    config_path="/Users/blackfortune/airflow/dags/cash_alert/cash_alert_smtp_config.yaml",
+):
+    if not os.path.isabs(config_path):
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        config_path = os.path.join(script_dir, config_path)
+
+    if not os.path.exists(config_path):
+        raise FileNotFoundError(f"未找到配置文件: {config_path}")
+    with open(config_path, "r", encoding="utf-8") as f:
+        configs = yaml.safe_load(f) or {}
+        return configs.get("email_configs"), configs.get("db_configs")
+
+
+# ============================= 2. 数据库查询 ==============================
+def fetch_risk_data(db_cfg):
+    """
+    按 2 天前及更早未存现累计现金判断是否达到风险阈值，
+    展示并排序最新单行记录的 Cash / DEPOSIT / paydate，
+    并通过 shopid (loc_id) 补全 ods_hr.ods_passport_status 信息（仅保留 passport_status 为 OUT 的记录）。
+    """
+    connection = psycopg2.connect(
+        host=db_cfg["host"],
+        port=db_cfg["port"],
+        user=db_cfg["user"],
+        password=db_cfg["password"],
+        database=db_cfg["database"],
+    )
+
+    base_cte = f"""
+        WITH ranked_rows AS (
+            SELECT
+                shopid,
+                paydate,
+                "Cash",
+                "DEPOSIT",
+                ROW_NUMBER() OVER (PARTITION BY shopid ORDER BY paydate DESC) AS rn
+            FROM {db_cfg['table_name']}
+            WHERE paydate::timestamp < NOW() - INTERVAL '2 days'
+        ),
+        latest_row AS (
+            SELECT
+                shopid,
+                paydate,
+                ROUND(COALESCE("Cash", 0)::numeric, 2) AS latest_cash
+            FROM ranked_rows
+            WHERE rn = 1
+              AND COALESCE("DEPOSIT", 0) = 0
+              AND COALESCE("Cash", 0) != 0
+        ),
+        last_deposit AS (
+            SELECT
+                shopid,
+                MAX(paydate) AS last_deposit_paydate
+            FROM {db_cfg['table_name']}
+            WHERE COALESCE("DEPOSIT", 0) > 0
+            GROUP BY shopid
+        ),
+        unsettled_cum AS (
+            SELECT
+                t.shopid,
+                ROUND(SUM(COALESCE(t."Cash", 0))::numeric, 2) AS cum_cash
+            FROM {db_cfg['table_name']} t
+            LEFT JOIN last_deposit ld
+                ON t.shopid = ld.shopid
+            WHERE t.paydate::timestamp < NOW() - INTERVAL '2 days'
+              AND (ld.last_deposit_paydate IS NULL OR t.paydate > ld.last_deposit_paydate)
+            GROUP BY t.shopid
+        ),
+        passport_dim AS (
+            SELECT
+                loc_id,
+                MAX(NULLIF(TRIM(brandname), '')) AS brandname,
+                MAX(NULLIF(TRIM(country), '')) AS country,
+                MAX(NULLIF(TRIM(city), '')) AS city,
+                MAX(NULLIF(TRIM(shoplname), '')) AS shop_name,
+                STRING_AGG(DISTINCT NULLIF(TRIM(loc_manager), ''), ' / ') AS loc_manager,
+                STRING_AGG(DISTINCT NULLIF(TRIM(store_manager), ''), ' / ') AS store_manager,
+                STRING_AGG(DISTINCT NULLIF(TRIM(ass_store_manager), ''), ' / ') AS ass_store_manager,
+                STRING_AGG(DISTINCT NULLIF(TRIM(passport_status), ''), ' / ') AS passport_status,
+                STRING_AGG(DISTINCT NULLIF(TRIM(remarks), ''), ' / ') AS remarks
+            FROM ods_hr.ods_passport_status
+            WHERE loc_id IS NOT NULL
+              AND UPPER(TRIM(COALESCE(passport_status, ''))) = 'OUT'
+            GROUP BY loc_id
+        ),
+        risk_base AS (
+            SELECT
+                COALESCE(pd.brandname, '') AS brandname,
+                lr.shopid,
+                COALESCE(pd.shop_name, '') AS shop_name,
+                COALESCE(pd.country, '') AS country,
+                COALESCE(pd.city, '') AS city,
+                COALESCE(pd.loc_manager, '') AS loc_manager,
+                COALESCE(pd.store_manager, '') AS store_manager,
+                COALESCE(pd.ass_store_manager, '') AS ass_store_manager,
+                COALESCE(pd.passport_status, '') AS passport_status,
+                COALESCE(pd.remarks, '') AS remarks,
+                lr.paydate,
+                lr.latest_cash,
+                ROUND(COALESCE(uc.cum_cash, lr.latest_cash)::numeric, 2) AS cum_cash
+            FROM latest_row lr
+            LEFT JOIN unsettled_cum uc
+                ON lr.shopid = uc.shopid
+            INNER JOIN passport_dim pd
+                ON lr.shopid::text = pd.loc_id::text
+        )
+    """
+
+    select_cols = """
+        brandname,
+        shopid,
+        shop_name,
+        country,
+        city,
+        loc_manager,
+        store_manager,
+        ass_store_manager,
+        passport_status,
+        remarks,
+        paydate,
+        latest_cash,
+        cum_cash
+    """
+
+    try:
+        with connection.cursor() as cursor:
+            sql_high = f"""
+                {base_cte}
+                SELECT {select_cols}
+                FROM risk_base
+                WHERE cum_cash > 1000
+                ORDER BY latest_cash DESC;
+            """
+            cursor.execute(sql_high)
+            high_risk_data = [list(row) for row in cursor.fetchall()]
+
+            sql_medium = f"""
+                {base_cte}
+                SELECT {select_cols}
+                FROM risk_base
+                WHERE cum_cash >= 500 AND cum_cash <= 1000
+                ORDER BY latest_cash DESC;
+            """
+            cursor.execute(sql_medium)
+            medium_risk_data = [list(row) for row in cursor.fetchall()]
+
+            sql_low = f"""
+                {base_cte}
+                SELECT {select_cols}
+                FROM risk_base
+                WHERE cum_cash > 0 AND cum_cash < 500
+                ORDER BY latest_cash DESC;
+            """
+            cursor.execute(sql_low)
+            low_risk_data = [list(row) for row in cursor.fetchall()]
+
+    except Exception as e:
+        print(f"数据库查询异常: {e}")
+        raise e
+    finally:
+        connection.close()
+
+    return high_risk_data, medium_risk_data, low_risk_data
+
+
+# ============================= 3. HTML 渲染 ==============================
+def build_rows(data_list, col_count=13):
+    if not data_list:
+        return f"<tr><td colspan='{col_count}' style='text-align:center; color: #999;'>No Data Available</td></tr>"
+    return "".join(
+        f"<tr>{''.join('<td>' + (str(c) if c is not None else '') + '</td>' for c in row)}</tr>"
+        for row in data_list
+    )
+
+
+def generate_table_html(high_risk_list, medium_risk_list, low_risk_list):
+    style = """<style>
+        body { font-family: 'Segoe UI', Arial, sans-serif; color: #333; line-height: 1.6; }
+        table { border-collapse: collapse; width: 100%; max-width: 1500px; font-size: 13px; margin-top: 10px; margin-bottom: 25px; }
+        th { background: #1a365d; color: white; padding: 10px; border: 1px solid #dddddd; text-align: left; }
+        td { padding: 10px; border: 1px solid #dddddd; white-space: nowrap; }
+        tr:nth-child(even) { background: #f8fafc; }
+        .section-title { font-size: 16px; color: #1a365d; margin-top: 25px; margin-bottom: 5px; font-weight: bold; }
+    </style>"""
+
+    date_str = datetime.now().strftime("%d %b %Y")
+    headers_html = (
+        "<thead><tr>"
+        "<th>brandname</th>"
+        "<th>shop_id</th>"
+        "<th>shop_name</th>"
+        "<th>country</th>"
+        "<th>city</th>"
+        "<th>loc_manager</th>"
+        "<th>store_manager</th>"
+        "<th>ass_store_manager</th>"
+        "<th>passport_status</th>"
+        "<th>remarks</th>"
+        "<th>paydate</th>"
+        "<th>latest_cash</th>"
+        "<th>cum_cash</th>"
+        "</tr></thead>"
+    )
+    return f"""<html><head>{style}</head><body>
+        <p>Dear All,</p>
+        <p class="section-title">Potential risk stores for {date_str}.</p>
+        <p><strong>1. Cumulative cash is over 1000 AED and no updates for 2 days.</strong></p>
+        <table>
+            {headers_html}
+            <tbody>{build_rows(high_risk_list, col_count=13)}</tbody>
+        </table>
+
+        <p><strong>2. Cumulative cash 500 to 1000 AED and no updates for 2 days.</strong></p>
+        <table>
+            {headers_html}
+            <tbody>{build_rows(medium_risk_list, col_count=13)}</tbody>
+        </table>
+
+        <p><strong>3. Cumulative cash is lower than 500 AED and no updates for 2 days.</strong></p>
+        <table>
+            {headers_html}
+            <tbody>{build_rows(low_risk_list, col_count=13)}</tbody>
+        </table>
+        <p>Kind regards,<br><strong>IT Dept</strong></p>
+    </body></html>"""
+
+
+# ============================= 4. 邮件发送 ==============================
+def send_sales_report(
+    server, sender, receivers, cc_list, high_risk_list, medium_risk_list, low_risk_list
+):
+    to_emails = [
+        r.strip()
+        for r in (receivers.split(",") if isinstance(receivers, str) else receivers)
+        if r
+    ]
+    cc_emails = (
+        [c.strip() for c in (cc_list.split(",") if isinstance(cc_list, str) else cc_list) if c]
+        if cc_list
+        else []
+    )
+
+    if not to_emails:
+        print("主收件人列表为空，取消发送。")
+        return
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = f"Cash Exception Alert Report for {datetime.now().strftime('%d-%m-%Y')}"
+    msg["From"] = sender
+    msg["To"] = ", ".join(to_emails)
+    if cc_emails:
+        msg["Cc"] = ", ".join(cc_emails)
+
+    html_content = generate_table_html(high_risk_list, medium_risk_list, low_risk_list)
+    msg.attach(MIMEText(html_content, "html", "utf-8"))
+    server.sendmail(sender, to_emails + cc_emails, msg.as_string())
+
+
+# ============================= 5. 主程序 ==============================
+def run_task(ds: str | None = None):
+    try:
+        email_cfg, db_cfg = load_configs()
+        print("正在从数据库拉取异常店铺现金数据...")
+        high_risk_data, medium_risk_data, low_risk_data = fetch_risk_data(db_cfg)
+        print(
+            f"数据拉取成功。高风险:{len(high_risk_data)}条, "
+            f"中风险:{len(medium_risk_data)}条, 低风险:{len(low_risk_data)}条"
+        )
+
+        print(f"正在连接到邮件服务器 {email_cfg['SMTP_SERVER']}:{email_cfg['SMTP_PORT']} ...")
+        with smtplib.SMTP_SSL(
+            email_cfg["SMTP_SERVER"], email_cfg["SMTP_PORT"], timeout=15
+        ) as server:
+            server.login(email_cfg["SENDER_EMAIL"], email_cfg["SENDER_PASSWORD"])
+            print("认证成功，开始发送现金告警邮件...")
+            send_sales_report(
+                server,
+                email_cfg["SENDER_EMAIL"],
+                email_cfg.get("RECEIVER_EMAIL", ""),
+                email_cfg.get("CC_LIST", ""),
+                high_risk_data,
+                medium_risk_data,
+                low_risk_data,
+            )
+            print("邮件发送成功！")
+
+    except Exception as e:
+        print(f"系统运行错误: {e}")
+
+
+def main():
+    run_task()
+
+
+if __name__ == "__main__":
+    main()
